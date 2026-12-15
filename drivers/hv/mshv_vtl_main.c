@@ -2518,6 +2518,9 @@ static bool mshv_snp_try_handle_exit(struct mshv_vtl_run *run, bool lower_vtl_ra
 	 */
 	if (!lower_vtl_ran)
 		return true;
+	/* Interrupt-only return: nothing for userspace to do. */
+	if (vmsa->guest_exit_code == SVM_EXIT_INTR)
+		goto handled;
 	if (!intr_inject)
 		return false;
 
@@ -2535,8 +2538,6 @@ static bool mshv_snp_try_handle_exit(struct mshv_vtl_run *run, bool lower_vtl_ra
 		run->flags |= MSHV_VTL_RUN_FLAG_HALTED;
 		run->offload_flags &= ~MSHV_VTL_OFFLOAD_FLAG_HALT_HLT;
 		run->offload_flags |= MSHV_VTL_OFFLOAD_FLAG_HALT_IDLE;
-		goto handled;
-	case SVM_EXIT_INTR:
 		goto handled;
 	case SVM_EXIT_MSR:
 		if ((u32)mshv_snp_read_vmsa_reg(run, vmsa,

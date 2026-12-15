@@ -122,7 +122,6 @@ static const char * const sev_status_feat_names[] = {
 	[MSR_AMD64_SNP_VMSA_REG_PROT_BIT]	= "VMSARegProt",
 	[MSR_AMD64_SNP_SMT_PROT_BIT]		= "SMTProt",
 	[MSR_AMD64_SNP_SECURE_AVIC_BIT]		= "SecureAVIC",
-	[MSR_AMD64_SNP_IBPB_ON_ENTRY_BIT]	= "IBPBOnEntry",
 };
 
 /*
@@ -1678,16 +1677,34 @@ static int snp_issue_guest_request(struct snp_guest_req *req)
 
 	vc_ghcb_invalidate(ghcb);
 
-	if (req->exit_code == SVM_VMGEXIT_EXT_GUEST_REQUEST) {
+	switch (req->exit_code) {
+	case SVM_VMGEXIT_EXT_GUEST_REQUEST:
 		ghcb_set_rax(ghcb, input->data_gpa);
 		ghcb_set_rbx(ghcb, input->data_npages);
+		break;
+	case SVM_VMGEXIT_TIO_GUEST_REQUEST:
+		ghcb_set_rax(ghcb, input->data_gpa);
+		ghcb_set_rbx(ghcb, input->data_npages);
+		ghcb_set_rcx(ghcb, req->pci_id);
+		ghcb_set_rdx(ghcb, req->mmio_range);
+		ghcb_set_sw_exit_info_1(ghcb, req->exitinfo1);
+		ghcb_set_sw_exit_info_2(ghcb, req->exitinfo2);
+		break;
+	default:
+		break;
 	}
 
 	ret = sev_es_ghcb_hv_call(ghcb, &ctxt, req->exit_code, input->req_gpa, input->resp_gpa);
 	if (ret)
 		goto e_put;
 
+	req->exitinfo1 = ghcb->save.sw_exit_info_1;
 	req->exitinfo2 = ghcb->save.sw_exit_info_2;
+
+	/* TODO: Only defined for the TIO_MSG_TDI_INFO_RSP */
+	if (req->exit_code == SVM_VMGEXIT_TIO_GUEST_REQUEST)
+		req->tdisp_state = ghcb_get_rdx(ghcb);
+
 	switch (req->exitinfo2) {
 	case 0:
 		break;
@@ -2023,7 +2040,8 @@ void snp_msg_free(struct snp_msg_desc *mdesc)
 	free_shared_pages(mdesc->request, sizeof(struct snp_guest_msg));
 	iounmap((__force void __iomem *)mdesc->secrets);
 
-	kfree_sensitive(mdesc);
+	memset(mdesc, 0, sizeof(*mdesc));
+	kfree(mdesc);
 }
 EXPORT_SYMBOL_GPL(snp_msg_free);
 

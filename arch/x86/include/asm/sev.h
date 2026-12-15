@@ -248,8 +248,16 @@ struct snp_guest_req {
 	size_t resp_sz;
 
 	u64 exit_code;
+	u64 exitinfo1;
 	u64 exitinfo2;
 	unsigned int vmpck_id;
+
+	/* TIO-specific fields */
+	u64 pci_id;
+	union {
+		u64 mmio_range;
+		u64 tdisp_state;
+	};
 	u8 msg_version;
 	u8 msg_type;
 

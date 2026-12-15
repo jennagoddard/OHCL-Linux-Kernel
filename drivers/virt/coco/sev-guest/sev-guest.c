@@ -176,7 +176,7 @@ static int get_ext_report(struct snp_guest_dev *snp_dev, struct snp_guest_reques
 	struct snp_guest_req req = {};
 	int ret, npages = 0, resp_len;
 	sockptr_t certs_address;
-	u64 pfn;
+	struct page *page;
 
 	if (sockptr_is_null(io->req_data) || sockptr_is_null(io->resp_data))
 		return -EINVAL;
@@ -211,16 +211,16 @@ static int get_ext_report(struct snp_guest_dev *snp_dev, struct snp_guest_reques
 	 * zeros to indicate that certificate data was not provided.
 	 */
 	npages = report_req->certs_len >> PAGE_SHIFT;
-	req.certs_data = alloc_pages_exact(npages << PAGE_SHIFT,
-					   GFP_KERNEL_ACCOUNT | __GFP_ZERO);
-	if (!req.certs_data)
+	page = alloc_pages(GFP_KERNEL_ACCOUNT | __GFP_ZERO,
+			   get_order(report_req->certs_len));
+	if (!page)
 		return -ENOMEM;
 
-	pfn = PHYS_PFN(virt_to_phys(req.certs_data));
+	req.certs_data = page_address(page);
 	ret = set_memory_decrypted((unsigned long)req.certs_data, npages);
 	if (ret) {
 		pr_err("failed to mark page shared, ret=%d\n", ret);
-		snp_leak_pages(pfn, npages);
+		__free_pages(page, get_order(report_req->certs_len));
 		return -EFAULT;
 	}
 
@@ -274,14 +274,69 @@ e_free:
 	kfree(report_resp);
 e_free_data:
 	if (npages) {
-		if (set_memory_encrypted((unsigned long)req.certs_data, npages)) {
+		if (set_memory_encrypted((unsigned long)req.certs_data, npages))
 			WARN_ONCE(ret, "failed to restore encryption mask (leak it)\n");
-			snp_leak_pages(pfn, npages);
-		} else {
-			free_pages_exact(req.certs_data, npages << PAGE_SHIFT);
-		}
+		else
+			__free_pages(page, get_order(report_req->certs_len));
 	}
 	return ret;
+}
+
+static int handle_tio_request(struct snp_guest_dev *snp_dev, struct snp_guest_request_ioctl *arg)
+{
+	struct snp_msg_desc *mdesc = snp_dev->msg_desc;
+	struct snp_guest_req req = {};
+	void *req_buf, *resp_buf;
+	int rc;
+
+	if (!arg->req_data || !arg->resp_data)
+		return -EINVAL;
+
+	if (!arg->req_size || !arg->resp_size)
+		return -EINVAL;
+
+	req_buf = kzalloc(arg->req_size, GFP_KERNEL);
+	if (!req_buf)
+		return -ENOMEM;
+
+	resp_buf = kzalloc(arg->resp_size, GFP_KERNEL);
+	if (!resp_buf) {
+		kfree(req_buf);
+		return -ENOMEM;
+	}
+
+	if (copy_from_user(req_buf, (void __user *)arg->req_data, arg->req_size)) {
+		rc = -EFAULT;
+		goto exit;
+	}
+
+	req.msg_version = arg->msg_version;
+	req.msg_type = arg->tio_msg;
+	req.vmpck_id = mdesc->vmpck_id;
+	req.req_buf = req_buf;
+	req.req_sz = arg->req_size;
+	req.resp_buf = resp_buf;
+	req.resp_sz = arg->resp_size;
+	req.exit_code = SVM_VMGEXIT_TIO_GUEST_REQUEST;
+	req.exitinfo1 = arg->exitinfo1;
+	req.pci_id = arg->pci_id;
+	req.mmio_range = arg->mmio_range;
+
+	rc = snp_send_guest_request(mdesc, &req);
+	arg->exitinfo1 = req.exitinfo1;
+	arg->exitinfo2 = req.exitinfo2;
+	arg->tdisp_state = req.tdisp_state;
+	if (rc)
+		goto exit;
+
+	if (copy_to_user((void __user *)arg->resp_data, resp_buf, arg->resp_size))
+		rc = -EFAULT;
+
+exit:
+	kfree(req_buf);
+	kfree(resp_buf);
+
+	return rc;
 }
 
 static long snp_guest_ioctl(struct file *file, unsigned int ioctl, unsigned long arg)
@@ -317,6 +372,9 @@ static long snp_guest_ioctl(struct file *file, unsigned int ioctl, unsigned long
 		io.req_data = USER_SOCKPTR((void __user *)input.req_data);
 		io.resp_data = USER_SOCKPTR((void __user *)input.resp_data);
 		ret = get_ext_report(snp_dev, &input, &io);
+		break;
+	case SNP_TIO_GUEST_REQUEST:
+		ret = handle_tio_request(snp_dev, &input);
 		break;
 	default:
 		break;
